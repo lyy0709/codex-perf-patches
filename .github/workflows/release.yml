@@ -61,6 +61,28 @@ jobs:
         shell: bash
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
+      # The v8 crate's build script downloads prebuilt static libs from
+      # denoland/rusty_v8, which has no musl artifacts. openai/codex publishes
+      # its own musl builds as rusty-v8-v<version> releases; point the build
+      # script at them, same as upstream's setup-rusty-v8 action.
+      - name: Fetch prebuilt rusty_v8 (musl)
+        if: contains(matrix.target, 'musl')
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          version="$(grep -A1 '^name = "v8"$' upstream/codex-rs/Cargo.lock | grep '^version' | cut -d'"' -f2)"
+          base_url="https://github.com/openai/codex/releases/download/rusty-v8-v${version}"
+          binding_dir="${RUNNER_TEMP}/rusty_v8"
+          mkdir -p "${binding_dir}"
+          curl -fsSL "${base_url}/librusty_v8_release_${TARGET}.a.gz" -o "${binding_dir}/librusty_v8_release_${TARGET}.a.gz"
+          curl -fsSL "${base_url}/src_binding_release_${TARGET}.rs" -o "${binding_dir}/src_binding_release_${TARGET}.rs"
+          curl -fsSL "${base_url}/rusty_v8_release_${TARGET}.sha256" -o "${binding_dir}/rusty_v8_release_${TARGET}.sha256"
+          (cd "${binding_dir}" && sha256sum -c "rusty_v8_release_${TARGET}.sha256")
+          echo "RUSTY_V8_ARCHIVE=${binding_dir}/librusty_v8_release_${TARGET}.a.gz" >> "$GITHUB_ENV"
+          echo "RUSTY_V8_SRC_BINDING_PATH=${binding_dir}/src_binding_release_${TARGET}.rs" >> "$GITHUB_ENV"
+
       - name: Build
         shell: bash
         working-directory: upstream/codex-rs
