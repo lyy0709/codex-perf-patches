@@ -1,0 +1,774 @@
+diff --git a/codex-rs/codex-mcp/src/connection_manager.rs b/codex-rs/codex-mcp/src/connection_manager.rs
+index 612b2ed..a396cdd 100644
+--- a/codex-rs/codex-mcp/src/connection_manager.rs
++++ b/codex-rs/codex-mcp/src/connection_manager.rs
+@@ -13,7 +13,6 @@ use std::sync::atomic::Ordering;
+ use std::time::Duration;
+ use std::time::Instant;
+ 
+-use crate::McpAuthStatusEntry;
+ use crate::codex_apps_cache::CodexAppsToolsCache;
+ use crate::codex_apps_cache::CodexAppsToolsCacheKey;
+ use crate::codex_apps_cache::CodexAppsToolsFetchSource;
+@@ -44,6 +43,7 @@ use async_channel::Sender;
+ use codex_api::SharedAuthProvider;
+ use codex_config::Constrained;
+ use codex_config::McpServerAuth;
++use codex_config::McpServerConfig;
+ use codex_config::McpServerTransportConfig;
+ use codex_config::types::AuthKeyringBackendKind;
+ use codex_config::types::OAuthCredentialsStoreMode;
+@@ -63,6 +63,7 @@ use codex_protocol::protocol::McpStartupUpdateEvent;
+ use codex_rmcp_client::ElicitationResponse;
+ use codex_rmcp_client::McpAuthState;
+ use codex_rmcp_client::McpLoginRequirement;
++use codex_rmcp_client::determine_streamable_http_auth_status_from_credentials;
+ use rmcp::model::ElicitationCapability;
+ use rmcp::model::ListResourceTemplatesResult;
+ use rmcp::model::ListResourcesResult;
+@@ -127,7 +128,6 @@ impl McpConnectionManager {
+         mcp_servers: &HashMap<String, EffectiveMcpServer>,
+         store_mode: OAuthCredentialsStoreMode,
+         keyring_backend_kind: AuthKeyringBackendKind,
+-        auth_entries: HashMap<String, McpAuthStatusEntry>,
+         approval_policy: &Constrained<AskForApproval>,
+         submit_id: String,
+         tx_event: Sender<Event>,
+@@ -189,18 +189,20 @@ impl McpConnectionManager {
+                 },
+             )
+             .await;
+-            let configured_config = server.configured_config();
++            let configured_config = server.configured_config().cloned();
+             // For built-in Codex Apps, `CODEX_CONNECTORS_TOKEN` is a debug
+             // override: it supplies runtime auth but bypasses the shared tools
+             // cache.
+             let uses_env_bearer_token =
+-                configured_config.is_some_and(|config| match &config.transport {
+-                    McpServerTransportConfig::StreamableHttp {
+-                        bearer_token_env_var,
+-                        ..
+-                    } => bearer_token_env_var.is_some(),
+-                    McpServerTransportConfig::Stdio { .. } => false,
+-                });
++                configured_config
++                    .as_ref()
++                    .is_some_and(|config| match &config.transport {
++                        McpServerTransportConfig::StreamableHttp {
++                            bearer_token_env_var,
++                            ..
++                        } => bearer_token_env_var.is_some(),
++                        McpServerTransportConfig::Stdio { .. } => false,
++                    });
+             let shares_codex_apps_tools_cache =
+                 should_share_codex_apps_tools_cache(&server_name, uses_env_bearer_token);
+             let codex_apps_tools_cache_context = shares_codex_apps_tools_cache.then(|| {
+@@ -226,6 +228,7 @@ impl McpConnectionManager {
+                 } else {
+                     chatgpt_auth_provider_for_server(&server, chatgpt_auth_provider)
+                 };
++            let has_runtime_auth = runtime_auth_provider.is_some();
+             let async_managed_client = AsyncManagedClient::new(
+                 server_name.clone(),
+                 startup_submit_id.clone(),
+@@ -245,20 +248,59 @@ impl McpConnectionManager {
+             clients.insert(server_name.clone(), async_managed_client.clone());
+             let tx_event = tx_event.clone();
+             let submit_id = startup_submit_id.clone();
+-            let auth_entry = auth_entries.get(&server_name).cloned();
+             join_set.spawn(async move {
+                 let mut outcome = async_managed_client.client().await;
+                 if cancel_token.is_cancelled() {
+                     outcome = Err(StartupOutcomeError::Cancelled);
+                 }
++                // Determining whether a server supports OAuth requires network
++                // round-trips (metadata discovery), so only consult locally
++                // stored credentials, and only when startup actually failed
++                // with an authentication error.
++                let auth_state = match &outcome {
++                    Err(error) if error.is_authentication_required() && !has_runtime_auth => {
++                        configured_config.as_ref().and_then(|config| {
++                            let McpServerTransportConfig::StreamableHttp {
++                                url,
++                                bearer_token_env_var,
++                                http_headers,
++                                env_http_headers,
++                            } = &config.transport
++                            else {
++                                return None;
++                            };
++                            match determine_streamable_http_auth_status_from_credentials(
++                                &server_name,
++                                url,
++                                bearer_token_env_var.as_deref(),
++                                http_headers.clone(),
++                                env_http_headers.clone(),
++                                store_mode,
++                                keyring_backend_kind,
++                            ) {
++                                Ok(auth_state) => auth_state,
++                                Err(error) => {
++                                    warn!(
++                                        "failed to read stored auth status for MCP server `{server_name}`: {error:?}"
++                                    );
++                                    None
++                                }
++                            }
++                        })
++                    }
++                    Ok(_) | Err(_) => None,
++                };
++                if cancel_token.is_cancelled() {
++                    outcome = Err(StartupOutcomeError::Cancelled);
++                }
+                 let status = match &outcome {
+                     Ok(_) => McpStartupStatus::Ready,
+                     Err(StartupOutcomeError::Cancelled) => McpStartupStatus::Cancelled,
+                     Err(error) => {
+-                        let reason = mcp_startup_failure_reason(auth_entry.as_ref(), error);
++                        let reason = mcp_startup_failure_reason(auth_state, error);
+                         let error_str = mcp_init_error_display(
+                             server_name.as_str(),
+-                            auth_entry.as_ref(),
++                            configured_config.as_ref(),
+                             error,
+                         );
+                         McpStartupStatus::Failed {
+@@ -951,14 +993,14 @@ async fn emit_update(
+ }
+ 
+ fn mcp_startup_failure_reason(
+-    entry: Option<&McpAuthStatusEntry>,
++    auth_state: Option<McpAuthState>,
+     error: &StartupOutcomeError,
+ ) -> Option<McpStartupFailureReason> {
+     if !error.is_authentication_required() {
+         return None;
+     }
+ 
+-    match entry.map(|entry| entry.auth_state) {
++    match auth_state {
+         Some(McpAuthState::LoggedOut(McpLoginRequirement::Reauthentication)) => {
+             Some(McpStartupFailureReason::ReauthenticationRequired)
+         }
+@@ -974,7 +1016,7 @@ fn mcp_startup_failure_reason(
+ 
+ fn mcp_init_error_display(
+     server_name: &str,
+-    entry: Option<&McpAuthStatusEntry>,
++    config: Option<&McpServerConfig>,
+     err: &StartupOutcomeError,
+ ) -> String {
+     if let Some(McpServerTransportConfig::StreamableHttp {
+@@ -982,7 +1024,7 @@ fn mcp_init_error_display(
+         bearer_token_env_var,
+         http_headers,
+         ..
+-    }) = entry.and_then(|entry| entry.config.as_ref().map(|config| &config.transport))
++    }) = config.map(|config| &config.transport)
+         && url == "https://api.githubcopilot.com/mcp/"
+         && bearer_token_env_var.is_none()
+         && http_headers.as_ref().map(HashMap::is_empty).unwrap_or(true)
+@@ -995,17 +1037,9 @@ fn mcp_init_error_display(
+             "The {server_name} MCP server is not logged in. Run `codex mcp login {server_name}`."
+         )
+     } else if is_mcp_client_startup_timeout_error(err) {
+-        let startup_timeout_secs = match entry {
+-            Some(entry) => match entry
+-                .config
+-                .as_ref()
+-                .and_then(|config| config.startup_timeout_sec)
+-            {
+-                Some(timeout) => timeout,
+-                None => DEFAULT_STARTUP_TIMEOUT,
+-            },
+-            None => DEFAULT_STARTUP_TIMEOUT,
+-        }
++        let startup_timeout_secs = config
++            .and_then(|config| config.startup_timeout_sec)
++            .unwrap_or(DEFAULT_STARTUP_TIMEOUT)
+         .as_secs();
+         format!(
+             "MCP client for `{server_name}` timed out after {startup_timeout_secs} seconds. Add or adjust `startup_timeout_sec` in your config.toml:\n[mcp_servers.{server_name}]\nstartup_timeout_sec = XX"
+diff --git a/codex-rs/codex-mcp/src/connection_manager_tests.rs b/codex-rs/codex-mcp/src/connection_manager_tests.rs
+index d8a1f18..b23d765 100644
+--- a/codex-rs/codex-mcp/src/connection_manager_tests.rs
++++ b/codex-rs/codex-mcp/src/connection_manager_tests.rs
+@@ -1539,7 +1539,6 @@ async fn no_local_runtime_fails_local_stdio_but_keeps_local_http_server() {
+         &mcp_servers,
+         OAuthCredentialsStoreMode::default(),
+         AuthKeyringBackendKind::default(),
+-        HashMap::new(),
+         &approval_policy,
+         String::new(),
+         tx_event,
+@@ -1619,35 +1618,32 @@ fn elicitation_capability_advertises_url_support_when_enabled() {
+ #[test]
+ fn mcp_init_error_display_prompts_for_github_pat() {
+     let server_name = "github";
+-    let entry = McpAuthStatusEntry {
+-        config: Some(McpServerConfig {
+-            auth: Default::default(),
+-            transport: McpServerTransportConfig::StreamableHttp {
+-                url: "https://api.githubcopilot.com/mcp/".to_string(),
+-                bearer_token_env_var: None,
+-                http_headers: None,
+-                env_http_headers: None,
+-            },
+-            environment_id: codex_config::DEFAULT_MCP_SERVER_ENVIRONMENT_ID.to_string(),
+-            enabled: true,
+-            required: false,
+-            supports_parallel_tool_calls: false,
+-            disabled_reason: None,
+-            startup_timeout_sec: None,
+-            tool_timeout_sec: None,
+-            default_tools_approval_mode: None,
+-            enabled_tools: None,
+-            disabled_tools: None,
+-            scopes: None,
+-            oauth: None,
+-            oauth_resource: None,
+-            tools: HashMap::new(),
+-        }),
+-        auth_state: McpAuthState::Unsupported,
++    let config = McpServerConfig {
++        auth: Default::default(),
++        transport: McpServerTransportConfig::StreamableHttp {
++            url: "https://api.githubcopilot.com/mcp/".to_string(),
++            bearer_token_env_var: None,
++            http_headers: None,
++            env_http_headers: None,
++        },
++        environment_id: codex_config::DEFAULT_MCP_SERVER_ENVIRONMENT_ID.to_string(),
++        enabled: true,
++        required: false,
++        supports_parallel_tool_calls: false,
++        disabled_reason: None,
++        startup_timeout_sec: None,
++        tool_timeout_sec: None,
++        default_tools_approval_mode: None,
++        enabled_tools: None,
++        disabled_tools: None,
++        scopes: None,
++        oauth: None,
++        oauth_resource: None,
++        tools: HashMap::new(),
+     };
+     let err: StartupOutcomeError = anyhow::anyhow!("OAuth is unsupported").into();
+ 
+-    let display = mcp_init_error_display(server_name, Some(&entry), &err);
++    let display = mcp_init_error_display(server_name, Some(&config), &err);
+ 
+     let expected = format!(
+         "GitHub MCP does not support OAuth. Log in by adding a personal access token (https://github.com/settings/personal-access-tokens) to your environment and config.toml:\n[mcp_servers.{server_name}]\nbearer_token_env_var = CODEX_GITHUB_PERSONAL_ACCESS_TOKEN"
+@@ -1661,7 +1657,7 @@ fn mcp_init_error_display_prompts_for_login_when_auth_required() {
+     let server_name = "example";
+     let err: StartupOutcomeError = anyhow::anyhow!("Auth required for server").into();
+ 
+-    let display = mcp_init_error_display(server_name, /*entry*/ None, &err);
++    let display = mcp_init_error_display(server_name, /*config*/ None, &err);
+ 
+     let expected = format!(
+         "The {server_name} MCP server is not logged in. Run `codex mcp login {server_name}`."
+@@ -1697,17 +1693,13 @@ fn mcp_startup_failure_reason_requires_existing_oauth_and_auth_failure() {
+         (Some(McpAuthState::OAuth), true, None),
+         (None, true, None),
+     ] {
+-        let entry = auth_state.map(|auth_state| McpAuthStatusEntry {
+-            config: None,
+-            auth_state,
+-        });
+         let error = StartupOutcomeError::Failed {
+             error: "startup failed".to_string(),
+             is_authentication_required,
+         };
+ 
+         assert_eq!(
+-            mcp_startup_failure_reason(entry.as_ref(), &error),
++            mcp_startup_failure_reason(auth_state, &error),
+             expected,
+             "auth_state={auth_state:?}, is_authentication_required={is_authentication_required}"
+         );
+@@ -1717,35 +1709,32 @@ fn mcp_startup_failure_reason_requires_existing_oauth_and_auth_failure() {
+ #[test]
+ fn mcp_init_error_display_reports_generic_errors() {
+     let server_name = "custom";
+-    let entry = McpAuthStatusEntry {
+-        config: Some(McpServerConfig {
+-            auth: Default::default(),
+-            transport: McpServerTransportConfig::StreamableHttp {
+-                url: "https://example.com".to_string(),
+-                bearer_token_env_var: Some("TOKEN".to_string()),
+-                http_headers: None,
+-                env_http_headers: None,
+-            },
+-            environment_id: codex_config::DEFAULT_MCP_SERVER_ENVIRONMENT_ID.to_string(),
+-            enabled: true,
+-            required: false,
+-            supports_parallel_tool_calls: false,
+-            disabled_reason: None,
+-            startup_timeout_sec: None,
+-            tool_timeout_sec: None,
+-            default_tools_approval_mode: None,
+-            enabled_tools: None,
+-            disabled_tools: None,
+-            scopes: None,
+-            oauth: None,
+-            oauth_resource: None,
+-            tools: HashMap::new(),
+-        }),
+-        auth_state: McpAuthState::Unsupported,
++    let config = McpServerConfig {
++        auth: Default::default(),
++        transport: McpServerTransportConfig::StreamableHttp {
++            url: "https://example.com".to_string(),
++            bearer_token_env_var: Some("TOKEN".to_string()),
++            http_headers: None,
++            env_http_headers: None,
++        },
++        environment_id: codex_config::DEFAULT_MCP_SERVER_ENVIRONMENT_ID.to_string(),
++        enabled: true,
++        required: false,
++        supports_parallel_tool_calls: false,
++        disabled_reason: None,
++        startup_timeout_sec: None,
++        tool_timeout_sec: None,
++        default_tools_approval_mode: None,
++        enabled_tools: None,
++        disabled_tools: None,
++        scopes: None,
++        oauth: None,
++        oauth_resource: None,
++        tools: HashMap::new(),
+     };
+     let err: StartupOutcomeError = anyhow::anyhow!("boom").into();
+ 
+-    let display = mcp_init_error_display(server_name, Some(&entry), &err);
++    let display = mcp_init_error_display(server_name, Some(&config), &err);
+ 
+     let expected = format!("MCP client for `{server_name}` failed to start: {err:#}");
+ 
+@@ -1757,7 +1746,7 @@ fn mcp_init_error_display_includes_startup_timeout_hint() {
+     let server_name = "slow";
+     let err: StartupOutcomeError = anyhow::anyhow!("request timed out").into();
+ 
+-    let display = mcp_init_error_display(server_name, /*entry*/ None, &err);
++    let display = mcp_init_error_display(server_name, /*config*/ None, &err);
+ 
+     assert_eq!(
+         "MCP client for `slow` timed out after 30 seconds. Add or adjust `startup_timeout_sec` in your config.toml:\n[mcp_servers.slow]\nstartup_timeout_sec = XX",
+diff --git a/codex-rs/codex-mcp/src/mcp/mod.rs b/codex-rs/codex-mcp/src/mcp/mod.rs
+index 847dbe2..9353ac5 100644
+--- a/codex-rs/codex-mcp/src/mcp/mod.rs
++++ b/codex-rs/codex-mcp/src/mcp/mod.rs
+@@ -308,14 +308,6 @@ pub async fn read_mcp_resource(
+ ) -> anyhow::Result<ReadResourceResult> {
+     let mut mcp_servers = effective_mcp_servers(config, auth);
+     mcp_servers.retain(|name, _| name == server);
+-    let auth_statuses = compute_auth_statuses(
+-        mcp_servers.iter(),
+-        config.mcp_oauth_credentials_store_mode,
+-        config.auth_keyring_backend_kind,
+-        auth,
+-        &runtime_context,
+-    )
+-    .await;
+     let (tx_event, rx_event) = unbounded();
+     drop(rx_event);
+     let cancel_token = CancellationToken::new();
+@@ -323,7 +315,6 @@ pub async fn read_mcp_resource(
+         &mcp_servers,
+         config.mcp_oauth_credentials_store_mode,
+         config.auth_keyring_backend_kind,
+-        auth_statuses,
+         &config.approval_policy,
+         String::new(),
+         tx_event,
+@@ -402,7 +393,6 @@ pub async fn collect_mcp_server_status_snapshot_with_detail(
+         &mcp_servers,
+         config.mcp_oauth_credentials_store_mode,
+         config.auth_keyring_backend_kind,
+-        auth_status_entries.clone(),
+         &config.approval_policy,
+         submit_id,
+         tx_event,
+diff --git a/codex-rs/core/src/connectors.rs b/codex-rs/core/src/connectors.rs
+index a35b717..8d3afda 100644
+--- a/codex-rs/core/src/connectors.rs
++++ b/codex-rs/core/src/connectors.rs
+@@ -38,7 +38,6 @@ use codex_mcp::McpRuntimeContext;
+ use codex_mcp::ToolInfo;
+ use codex_mcp::ToolPluginProvenance;
+ use codex_mcp::codex_apps_tools_cache_key;
+-use codex_mcp::compute_auth_statuses;
+ use codex_mcp::effective_mcp_servers;
+ use codex_mcp::tool_plugin_provenance;
+ 
+@@ -235,14 +234,6 @@ pub async fn list_accessible_connectors_from_mcp_tools_with_mcp_manager(
+ 
+     let runtime_context =
+         McpRuntimeContext::new(Arc::clone(&environment_manager), config.cwd.to_path_buf());
+-    let auth_status_entries = compute_auth_statuses(
+-        mcp_servers.iter(),
+-        config.mcp_oauth_credentials_store_mode,
+-        config.auth_keyring_backend_kind(),
+-        auth.as_ref(),
+-        &runtime_context,
+-    )
+-    .await;
+ 
+     let (tx_event, rx_event) = unbounded();
+     drop(rx_event);
+@@ -255,7 +246,6 @@ pub async fn list_accessible_connectors_from_mcp_tools_with_mcp_manager(
+         &mcp_servers,
+         config.mcp_oauth_credentials_store_mode,
+         config.auth_keyring_backend_kind(),
+-        auth_status_entries,
+         &config.permissions.approval_policy,
+         INITIAL_SUBMIT_ID.to_owned(),
+         tx_event,
+diff --git a/codex-rs/core/src/mcp_tool_call_tests.rs b/codex-rs/core/src/mcp_tool_call_tests.rs
+index 99d935c..d1e366c 100644
+--- a/codex-rs/core/src/mcp_tool_call_tests.rs
++++ b/codex-rs/core/src/mcp_tool_call_tests.rs
+@@ -1441,7 +1441,6 @@ async fn host_owned_codex_apps_manager(
+         &mcp_servers,
+         turn_context.config.mcp_oauth_credentials_store_mode,
+         turn_context.config.auth_keyring_backend_kind(),
+-        HashMap::new(),
+         &turn_context.approval_policy,
+         turn_context.sub_id.clone(),
+         tx_event,
+diff --git a/codex-rs/core/src/session/mcp.rs b/codex-rs/core/src/session/mcp.rs
+index b6dd64a..2c7ad39 100644
+--- a/codex-rs/core/src/session/mcp.rs
++++ b/codex-rs/core/src/session/mcp.rs
+@@ -344,14 +344,6 @@ impl Session {
+                 turn_context.cwd.to_path_buf()
+             });
+         let mcp_runtime_context = McpRuntimeContext::new(environment_manager, cwd);
+-        let auth_statuses = compute_auth_statuses(
+-            mcp_servers.iter(),
+-            mcp_config.mcp_oauth_credentials_store_mode,
+-            mcp_config.auth_keyring_backend_kind,
+-            auth.as_ref(),
+-            &mcp_runtime_context,
+-        )
+-        .await;
+         let mcp_startup_cancellation_token = {
+             let mut guard = self.services.mcp_startup_cancellation_token.lock().await;
+             // The previous runtime owns the old token and may still be serving an in-flight step.
+@@ -368,7 +360,6 @@ impl Session {
+             &mcp_servers,
+             mcp_config.mcp_oauth_credentials_store_mode,
+             mcp_config.auth_keyring_backend_kind,
+-            auth_statuses,
+             &turn_context.approval_policy,
+             turn_context.sub_id.clone(),
+             self.get_tx_event(),
+diff --git a/codex-rs/core/src/session/mod.rs b/codex-rs/core/src/session/mod.rs
+index 9339413..8b1f9b6 100644
+--- a/codex-rs/core/src/session/mod.rs
++++ b/codex-rs/core/src/session/mod.rs
+@@ -332,7 +332,6 @@ use codex_core_plugins::PluginsManager;
+ use codex_core_plugins::RecommendedPluginCandidatesInput;
+ use codex_git_utils::get_git_repo_root;
+ use codex_mcp::McpConfig;
+-use codex_mcp::compute_auth_statuses;
+ use codex_mcp::effective_mcp_servers;
+ use codex_otel::SessionTelemetry;
+ use codex_otel::THREAD_STARTED_METRIC;
+diff --git a/codex-rs/core/src/session/session.rs b/codex-rs/core/src/session/session.rs
+index 32be481..edadd60 100644
+--- a/codex-rs/core/src/session/session.rs
++++ b/codex-rs/core/src/session/session.rs
+@@ -680,7 +680,6 @@ impl Session {
+             .unwrap_or_else(|| session_configuration.cwd().to_path_buf());
+         let mcp_runtime_context =
+             McpRuntimeContext::new(Arc::clone(&environment_manager), mcp_runtime_cwd);
+-        let mcp_runtime_context_for_auth = mcp_runtime_context.clone();
+         let auth_and_mcp_fut = async move {
+             let auth = auth_manager_clone.auth().await;
+             let mcp_projection = mcp_manager_for_mcp
+@@ -694,21 +693,7 @@ impl Session {
+             let mcp_config = &mcp_projection.config;
+             let mcp_servers = codex_mcp::effective_mcp_servers(mcp_config, auth.as_ref());
+             let tool_plugin_provenance = codex_mcp::tool_plugin_provenance(mcp_config);
+-            let auth_statuses = compute_auth_statuses(
+-                mcp_servers.iter(),
+-                config_for_mcp.mcp_oauth_credentials_store_mode,
+-                config_for_mcp.auth_keyring_backend_kind(),
+-                auth.as_ref(),
+-                &mcp_runtime_context_for_auth,
+-            )
+-            .await;
+-            (
+-                auth,
+-                mcp_projection,
+-                mcp_servers,
+-                auth_statuses,
+-                tool_plugin_provenance,
+-            )
++            (auth, mcp_projection, mcp_servers, tool_plugin_provenance)
+         }
+         .instrument(info_span!(
+             "session_init.auth_mcp",
+@@ -719,7 +704,7 @@ impl Session {
+         let (
+             thread_persistence_result,
+             state_db_ctx,
+-            (auth, mcp_projection, mcp_servers, auth_statuses, tool_plugin_provenance),
++            (auth, mcp_projection, mcp_servers, tool_plugin_provenance),
+         ) = tokio::join!(thread_persistence_fut, state_db_fut, auth_and_mcp_fut);
+ 
+         let mut live_thread_init =
+@@ -1210,7 +1195,6 @@ impl Session {
+                 &mcp_servers,
+                 config.mcp_oauth_credentials_store_mode,
+                 config.auth_keyring_backend_kind(),
+-                auth_statuses,
+                 &session_configuration.approval_policy,
+                 INITIAL_SUBMIT_ID.to_owned(),
+                 tx_event.clone(),
+diff --git a/codex-rs/core/tests/suite/mcp_auth_refresh.rs b/codex-rs/core/tests/suite/mcp_auth_refresh.rs
+index d1fc1d8..f41570e 100644
+--- a/codex-rs/core/tests/suite/mcp_auth_refresh.rs
++++ b/codex-rs/core/tests/suite/mcp_auth_refresh.rs
+@@ -88,7 +88,6 @@ async fn hosted_plugin_runtime_ps_mcp_tool_calls_use_current_auth_manager_token(
+         &mcp_servers,
+         OAuthCredentialsStoreMode::default(),
+         AuthKeyringBackendKind::default(),
+-        HashMap::new(),
+         &approval_policy,
+         "test".to_string(),
+         tx_event,
+diff --git a/codex-rs/rmcp-client/src/auth_status.rs b/codex-rs/rmcp-client/src/auth_status.rs
+index 32c244a..b8f0e53 100644
+--- a/codex-rs/rmcp-client/src/auth_status.rs
++++ b/codex-rs/rmcp-client/src/auth_status.rs
+@@ -125,6 +125,32 @@ pub async fn determine_streamable_http_auth_status_with_http_client(
+     )
+ }
+ 
++/// Determine authentication status using only configured and stored credentials.
++///
++/// Returns `None` when determining the status would require OAuth metadata discovery.
++pub fn determine_streamable_http_auth_status_from_credentials(
++    server_name: &str,
++    url: &str,
++    bearer_token_env_var: Option<&str>,
++    http_headers: Option<HashMap<String, String>>,
++    env_http_headers: Option<HashMap<String, String>>,
++    store_mode: OAuthCredentialsStoreMode,
++    keyring_backend_kind: AuthKeyringBackendKind,
++) -> Result<Option<McpAuthState>> {
++    match auth_status_before_discovery(
++        server_name,
++        url,
++        bearer_token_env_var,
++        http_headers,
++        env_http_headers,
++        store_mode,
++        keyring_backend_kind,
++    )? {
++        AuthStatusCheck::Complete(status) => Ok(Some(status)),
++        AuthStatusCheck::Discover(_) => Ok(None),
++    }
++}
++
+ fn auth_status_before_discovery(
+     server_name: &str,
+     url: &str,
+diff --git a/codex-rs/rmcp-client/src/lib.rs b/codex-rs/rmcp-client/src/lib.rs
+index e57eb36..e8e3646 100644
+--- a/codex-rs/rmcp-client/src/lib.rs
++++ b/codex-rs/rmcp-client/src/lib.rs
+@@ -17,6 +17,7 @@ pub use auth_status::McpAuthState;
+ pub use auth_status::McpLoginRequirement;
+ pub use auth_status::StreamableHttpOAuthDiscovery;
+ pub use auth_status::determine_streamable_http_auth_status;
++pub use auth_status::determine_streamable_http_auth_status_from_credentials;
+ pub use auth_status::determine_streamable_http_auth_status_with_http_client;
+ pub use auth_status::discover_streamable_http_oauth;
+ pub use auth_status::discover_streamable_http_oauth_with_http_client;
+diff --git a/codex-rs/windows-sandbox-rs/src/acl.rs b/codex-rs/windows-sandbox-rs/src/acl.rs
+index 4b859b0..49a5327 100644
+--- a/codex-rs/windows-sandbox-rs/src/acl.rs
++++ b/codex-rs/windows-sandbox-rs/src/acl.rs
+@@ -49,6 +49,7 @@ use windows_sys::Win32::Storage::FileSystem::OPEN_EXISTING;
+ use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
+ const SE_KERNEL_OBJECT: u32 = 6;
+ const INHERIT_ONLY_ACE: u8 = 0x08;
++const INHERITED_ACE: u8 = 0x10;
+ const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+ const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+ const GENERIC_READ_MASK: u32 = 0x8000_0000;
+@@ -103,6 +104,26 @@ pub unsafe fn dacl_mask_allows(
+     psids: &[*mut c_void],
+     desired_mask: u32,
+     require_all_bits: bool,
++) -> bool {
++    dacl_mask_allows_filtered(
++        p_dacl,
++        psids,
++        desired_mask,
++        require_all_bits,
++        /*explicit_only*/ false,
++    )
++}
++
++/// Like [`dacl_mask_allows`], but with `explicit_only` set, ACEs inherited from
++/// an ancestor directory are ignored. Use this when deciding whether rewriting
++/// this object's DACL can change the answer: `SetEntriesInAclW` with
++/// `SET_ACCESS` only replaces explicit ACEs, so inherited ones are unaffected.
++pub unsafe fn dacl_mask_allows_filtered(
++    p_dacl: *mut ACL,
++    psids: &[*mut c_void],
++    desired_mask: u32,
++    require_all_bits: bool,
++    explicit_only: bool,
+ ) -> bool {
+     if p_dacl.is_null() {
+         return false;
+@@ -135,6 +156,9 @@ pub unsafe fn dacl_mask_allows(
+         if (hdr.AceFlags & INHERIT_ONLY_ACE) != 0 {
+             continue;
+         }
++        if explicit_only && (hdr.AceFlags & INHERITED_ACE) != 0 {
++            continue;
++        }
+         let base = p_ace as usize;
+         let sid_ptr =
+             (base + std::mem::size_of::<ACE_HEADER>() + std::mem::size_of::<u32>()) as *mut c_void;
+@@ -166,10 +190,27 @@ pub fn path_mask_allows(
+     psids: &[*mut c_void],
+     desired_mask: u32,
+     require_all_bits: bool,
++) -> Result<bool> {
++    path_mask_allows_filtered(
++        path,
++        psids,
++        desired_mask,
++        require_all_bits,
++        /*explicit_only*/ false,
++    )
++}
++
++/// Path-based wrapper around [`dacl_mask_allows_filtered`] (single DACL fetch).
++pub fn path_mask_allows_filtered(
++    path: &Path,
++    psids: &[*mut c_void],
++    desired_mask: u32,
++    require_all_bits: bool,
++    explicit_only: bool,
+ ) -> Result<bool> {
+     unsafe {
+         let (p_dacl, sd) = fetch_dacl_handle(path)?;
+-        let has = dacl_mask_allows(p_dacl, psids, desired_mask, require_all_bits);
++        let has = dacl_mask_allows_filtered(p_dacl, psids, desired_mask, require_all_bits, explicit_only);
+         if !sd.is_null() {
+             LocalFree(sd as HLOCAL);
+         }
+@@ -317,12 +358,19 @@ unsafe fn ensure_allow_mask_aces_with_inheritance_impl(
+     let (p_dacl, p_sd) = fetch_dacl_handle(path)?;
+     let mut entries: Vec<EXPLICIT_ACCESS_W> = Vec::new();
+     for sid in sids {
++        // Only explicit ACEs count toward the disallow check: SET_ACCESS can
++        // replace explicit ACEs for the trustee but never removes ACEs
++        // inherited from an ancestor. Treating an inherited stale grant (for
++        // example a legacy FILE_DELETE_CHILD ACE on a parent directory) as
++        // "needs fixing" would rewrite this DACL on every command, repropagate
++        // inheritance across the whole tree, and still never converge.
+         if dacl_mask_allows(p_dacl, &[*sid], allow_mask, /*require_all_bits*/ true)
+-            && !dacl_mask_allows(
++            && !dacl_mask_allows_filtered(
+                 p_dacl,
+                 &[*sid],
+                 disallow_mask,
+                 /*require_all_bits*/ false,
++                /*explicit_only*/ true,
+             )
+         {
+             continue;
+diff --git a/codex-rs/windows-sandbox-rs/src/bin/setup_main/win.rs b/codex-rs/windows-sandbox-rs/src/bin/setup_main/win.rs
+index efe9f6a..dc99f96 100644
+--- a/codex-rs/windows-sandbox-rs/src/bin/setup_main/win.rs
++++ b/codex-rs/windows-sandbox-rs/src/bin/setup_main/win.rs
+@@ -22,6 +22,7 @@ use codex_windows_sandbox::is_command_cwd_root;
+ use codex_windows_sandbox::log_note;
+ use codex_windows_sandbox::log_writer;
+ use codex_windows_sandbox::path_mask_allows;
++use codex_windows_sandbox::path_mask_allows_filtered;
+ use codex_windows_sandbox::sandbox_bin_dir;
+ use codex_windows_sandbox::sandbox_dir;
+ use codex_windows_sandbox::sandbox_secrets_dir;
+@@ -169,11 +170,16 @@ fn write_root_needs_refresh(root: &Path, psid: *mut c_void) -> Result<bool> {
+     )? {
+         return Ok(true);
+     }
+-    path_mask_allows(
++    // A refresh replaces explicit ACEs only; a stale FILE_DELETE_CHILD grant
++    // inherited from an ancestor directory cannot be removed here, so treating
++    // it as stale would trigger a full-workspace ACL rewrite on every command
++    // without ever converging.
++    path_mask_allows_filtered(
+         root,
+         &[psid],
+         FILE_DELETE_CHILD,
+         /*require_all_bits*/ false,
++        /*explicit_only*/ true,
+     )
+ }
+ 
+@@ -1144,6 +1150,38 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn write_root_refresh_ignores_inherited_stale_delete_child_grant() {
++        let temp = tempfile::tempdir().expect("tempdir");
++        let codex_home = temp.path().join("codex-home");
++        let parent = temp.path().join("parent");
++        fs::create_dir_all(&codex_home).expect("create codex home");
++        fs::create_dir_all(&parent).expect("create parent");
++
++        let workspace = parent.join("workspace");
++        let sid = workspace_write_cap_sid_for_root(&codex_home, &workspace, &workspace)
++            .expect("workspace sid");
++        let psid = unsafe { convert_string_sid_to_sid(&sid).expect("convert workspace sid") };
++        // A legacy Codex version left an inheritable stale grant on an
++        // ancestor directory. The workspace created below inherits it.
++        let stale_write_mask = WRITE_ROOT_ALLOW_MASK | FILE_DELETE_CHILD;
++        let seeded = unsafe { ensure_allow_mask_aces(&parent, &[psid], stale_write_mask) }
++            .expect("seed stale write ACE on parent");
++        fs::create_dir_all(&workspace).expect("create workspace");
++
++        // The inherited grant cannot be replaced from the workspace, so it
++        // must neither report the root as stale nor trigger a rewrite.
++        let needs_refresh =
++            write_root_needs_refresh(&workspace, psid).expect("check inherited write ACE");
++        let rewrote = unsafe { ensure_allow_write_aces(&workspace, &[psid]) }
++            .expect("ensure write ACEs with inherited stale grant");
++        unsafe {
++            LocalFree(psid as HLOCAL);
++        }
++
++        assert_eq!((seeded, needs_refresh, rewrote), (true, false, false));
++    }
++
+     #[test]
+     fn deny_path_under_active_root_uses_only_matching_root_sid() {
+         let temp = tempfile::tempdir().expect("tempdir");
+diff --git a/codex-rs/windows-sandbox-rs/src/lib.rs b/codex-rs/windows-sandbox-rs/src/lib.rs
+index 2a394f1..07a558e 100644
+--- a/codex-rs/windows-sandbox-rs/src/lib.rs
++++ b/codex-rs/windows-sandbox-rs/src/lib.rs
+@@ -148,6 +148,8 @@ pub use acl::fetch_dacl_handle;
+ #[cfg(target_os = "windows")]
+ pub use acl::path_mask_allows;
+ #[cfg(target_os = "windows")]
++pub use acl::path_mask_allows_filtered;
++#[cfg(target_os = "windows")]
+ pub use audit::apply_world_writable_scan_and_denies_for_permissions;
+ #[cfg(target_os = "windows")]
+ pub use cap::load_or_create_cap_sids;

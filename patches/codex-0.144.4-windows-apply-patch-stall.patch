@@ -1,0 +1,181 @@
+diff --git a/codex-rs/windows-sandbox-rs/src/acl.rs b/codex-rs/windows-sandbox-rs/src/acl.rs
+index 4b859b0..49a5327 100644
+--- a/codex-rs/windows-sandbox-rs/src/acl.rs
++++ b/codex-rs/windows-sandbox-rs/src/acl.rs
+@@ -49,6 +49,7 @@ use windows_sys::Win32::Storage::FileSystem::OPEN_EXISTING;
+ use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
+ const SE_KERNEL_OBJECT: u32 = 6;
+ const INHERIT_ONLY_ACE: u8 = 0x08;
++const INHERITED_ACE: u8 = 0x10;
+ const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+ const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+ const GENERIC_READ_MASK: u32 = 0x8000_0000;
+@@ -103,6 +104,26 @@ pub unsafe fn dacl_mask_allows(
+     psids: &[*mut c_void],
+     desired_mask: u32,
+     require_all_bits: bool,
++) -> bool {
++    dacl_mask_allows_filtered(
++        p_dacl,
++        psids,
++        desired_mask,
++        require_all_bits,
++        /*explicit_only*/ false,
++    )
++}
++
++/// Like [`dacl_mask_allows`], but with `explicit_only` set, ACEs inherited from
++/// an ancestor directory are ignored. Use this when deciding whether rewriting
++/// this object's DACL can change the answer: `SetEntriesInAclW` with
++/// `SET_ACCESS` only replaces explicit ACEs, so inherited ones are unaffected.
++pub unsafe fn dacl_mask_allows_filtered(
++    p_dacl: *mut ACL,
++    psids: &[*mut c_void],
++    desired_mask: u32,
++    require_all_bits: bool,
++    explicit_only: bool,
+ ) -> bool {
+     if p_dacl.is_null() {
+         return false;
+@@ -135,6 +156,9 @@ pub unsafe fn dacl_mask_allows(
+         if (hdr.AceFlags & INHERIT_ONLY_ACE) != 0 {
+             continue;
+         }
++        if explicit_only && (hdr.AceFlags & INHERITED_ACE) != 0 {
++            continue;
++        }
+         let base = p_ace as usize;
+         let sid_ptr =
+             (base + std::mem::size_of::<ACE_HEADER>() + std::mem::size_of::<u32>()) as *mut c_void;
+@@ -166,10 +190,27 @@ pub fn path_mask_allows(
+     psids: &[*mut c_void],
+     desired_mask: u32,
+     require_all_bits: bool,
++) -> Result<bool> {
++    path_mask_allows_filtered(
++        path,
++        psids,
++        desired_mask,
++        require_all_bits,
++        /*explicit_only*/ false,
++    )
++}
++
++/// Path-based wrapper around [`dacl_mask_allows_filtered`] (single DACL fetch).
++pub fn path_mask_allows_filtered(
++    path: &Path,
++    psids: &[*mut c_void],
++    desired_mask: u32,
++    require_all_bits: bool,
++    explicit_only: bool,
+ ) -> Result<bool> {
+     unsafe {
+         let (p_dacl, sd) = fetch_dacl_handle(path)?;
+-        let has = dacl_mask_allows(p_dacl, psids, desired_mask, require_all_bits);
++        let has = dacl_mask_allows_filtered(p_dacl, psids, desired_mask, require_all_bits, explicit_only);
+         if !sd.is_null() {
+             LocalFree(sd as HLOCAL);
+         }
+@@ -317,12 +358,19 @@ unsafe fn ensure_allow_mask_aces_with_inheritance_impl(
+     let (p_dacl, p_sd) = fetch_dacl_handle(path)?;
+     let mut entries: Vec<EXPLICIT_ACCESS_W> = Vec::new();
+     for sid in sids {
++        // Only explicit ACEs count toward the disallow check: SET_ACCESS can
++        // replace explicit ACEs for the trustee but never removes ACEs
++        // inherited from an ancestor. Treating an inherited stale grant (for
++        // example a legacy FILE_DELETE_CHILD ACE on a parent directory) as
++        // "needs fixing" would rewrite this DACL on every command, repropagate
++        // inheritance across the whole tree, and still never converge.
+         if dacl_mask_allows(p_dacl, &[*sid], allow_mask, /*require_all_bits*/ true)
+-            && !dacl_mask_allows(
++            && !dacl_mask_allows_filtered(
+                 p_dacl,
+                 &[*sid],
+                 disallow_mask,
+                 /*require_all_bits*/ false,
++                /*explicit_only*/ true,
+             )
+         {
+             continue;
+diff --git a/codex-rs/windows-sandbox-rs/src/bin/setup_main/win.rs b/codex-rs/windows-sandbox-rs/src/bin/setup_main/win.rs
+index efe9f6a..dc99f96 100644
+--- a/codex-rs/windows-sandbox-rs/src/bin/setup_main/win.rs
++++ b/codex-rs/windows-sandbox-rs/src/bin/setup_main/win.rs
+@@ -22,6 +22,7 @@ use codex_windows_sandbox::is_command_cwd_root;
+ use codex_windows_sandbox::log_note;
+ use codex_windows_sandbox::log_writer;
+ use codex_windows_sandbox::path_mask_allows;
++use codex_windows_sandbox::path_mask_allows_filtered;
+ use codex_windows_sandbox::sandbox_bin_dir;
+ use codex_windows_sandbox::sandbox_dir;
+ use codex_windows_sandbox::sandbox_secrets_dir;
+@@ -169,11 +170,16 @@ fn write_root_needs_refresh(root: &Path, psid: *mut c_void) -> Result<bool> {
+     )? {
+         return Ok(true);
+     }
+-    path_mask_allows(
++    // A refresh replaces explicit ACEs only; a stale FILE_DELETE_CHILD grant
++    // inherited from an ancestor directory cannot be removed here, so treating
++    // it as stale would trigger a full-workspace ACL rewrite on every command
++    // without ever converging.
++    path_mask_allows_filtered(
+         root,
+         &[psid],
+         FILE_DELETE_CHILD,
+         /*require_all_bits*/ false,
++        /*explicit_only*/ true,
+     )
+ }
+ 
+@@ -1144,6 +1150,38 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn write_root_refresh_ignores_inherited_stale_delete_child_grant() {
++        let temp = tempfile::tempdir().expect("tempdir");
++        let codex_home = temp.path().join("codex-home");
++        let parent = temp.path().join("parent");
++        fs::create_dir_all(&codex_home).expect("create codex home");
++        fs::create_dir_all(&parent).expect("create parent");
++
++        let workspace = parent.join("workspace");
++        let sid = workspace_write_cap_sid_for_root(&codex_home, &workspace, &workspace)
++            .expect("workspace sid");
++        let psid = unsafe { convert_string_sid_to_sid(&sid).expect("convert workspace sid") };
++        // A legacy Codex version left an inheritable stale grant on an
++        // ancestor directory. The workspace created below inherits it.
++        let stale_write_mask = WRITE_ROOT_ALLOW_MASK | FILE_DELETE_CHILD;
++        let seeded = unsafe { ensure_allow_mask_aces(&parent, &[psid], stale_write_mask) }
++            .expect("seed stale write ACE on parent");
++        fs::create_dir_all(&workspace).expect("create workspace");
++
++        // The inherited grant cannot be replaced from the workspace, so it
++        // must neither report the root as stale nor trigger a rewrite.
++        let needs_refresh =
++            write_root_needs_refresh(&workspace, psid).expect("check inherited write ACE");
++        let rewrote = unsafe { ensure_allow_write_aces(&workspace, &[psid]) }
++            .expect("ensure write ACEs with inherited stale grant");
++        unsafe {
++            LocalFree(psid as HLOCAL);
++        }
++
++        assert_eq!((seeded, needs_refresh, rewrote), (true, false, false));
++    }
++
+     #[test]
+     fn deny_path_under_active_root_uses_only_matching_root_sid() {
+         let temp = tempfile::tempdir().expect("tempdir");
+diff --git a/codex-rs/windows-sandbox-rs/src/lib.rs b/codex-rs/windows-sandbox-rs/src/lib.rs
+index 2a394f1..07a558e 100644
+--- a/codex-rs/windows-sandbox-rs/src/lib.rs
++++ b/codex-rs/windows-sandbox-rs/src/lib.rs
+@@ -148,6 +148,8 @@ pub use acl::fetch_dacl_handle;
+ #[cfg(target_os = "windows")]
+ pub use acl::path_mask_allows;
+ #[cfg(target_os = "windows")]
++pub use acl::path_mask_allows_filtered;
++#[cfg(target_os = "windows")]
+ pub use audit::apply_world_writable_scan_and_denies_for_permissions;
+ #[cfg(target_os = "windows")]
+ pub use cap::load_or_create_cap_sids;
