@@ -21,6 +21,37 @@
 
 所有补丁**只保证在 `rust-v0.144.4` 标签上干净应用**。附带测试;`cargo check --all-targets` 在宿主平台与 `x86_64-pc-windows-gnu` 目标均通过。
 
+## 预编译二进制(无需 Rust 环境)
+
+直接从 [**Releases**](https://github.com/lyy0709/codex-perf-patches/releases) 下载,无需任何工具链:
+
+| 平台 | 文件 |
+|------|------|
+| macOS Apple Silicon | `codex-aarch64-apple-darwin.tar.gz` |
+| macOS Intel | `codex-x86_64-apple-darwin.tar.gz` |
+| Linux x86_64(musl 静态链接) | `codex-x86_64-unknown-linux-musl.tar.gz` |
+| Linux arm64(musl 静态链接) | `codex-aarch64-unknown-linux-musl.tar.gz` |
+| Windows x64 | `codex-x86_64-pc-windows-msvc.zip` |
+
+**来源可验证:**所有产物均由本仓库公开的 [GitHub Actions workflow](./.github/workflows/release.yml) 在 GitHub 官方 runner 上构建——输入只有上游 `rust-v0.144.4` 标签 + `patches/codex-0.144.4-all.patch`,每个 Release 都能点进对应的完整构建日志。下载后用 `SHA256SUMS.txt` 校验:
+
+```bash
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+```
+
+覆盖 npm 安装的 codex:
+
+```bash
+tar xzf codex-<target>.tar.gz
+./scripts/install-npm.sh ./codex        # macOS / Linux;自动备份原文件
+```
+
+Windows 用户:备份并替换
+`<npm root -g>\@openai\codex\node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\bin\codex.exe`
+为解压出的 `codex.exe` 即可。
+
+不想信任预编译产物?往下看,从源码构建只需一条脚本。
+
 ## 使用方法
 
 ### 1. 编译打过补丁的二进制

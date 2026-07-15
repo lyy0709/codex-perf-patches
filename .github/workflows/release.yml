@@ -1,0 +1,117 @@
+name: Build patched binaries
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Release tag to create (e.g. v0.144.4-patched.1)
+        required: true
+        default: v0.144.4-patched.1
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM_TAG: rust-v0.144.4
+  PATCH: patches/codex-0.144.4-all.patch
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-14
+            target: aarch64-apple-darwin
+          - runner: macos-13
+            target: x86_64-apple-darwin
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Clone upstream at pinned tag
+        shell: bash
+        run: git clone --depth 1 --branch "$UPSTREAM_TAG" https://github.com/openai/codex upstream
+
+      - name: Apply patch
+        shell: bash
+        run: |
+          git -C upstream apply --check "$GITHUB_WORKSPACE/$PATCH"
+          git -C upstream apply "$GITHUB_WORKSPACE/$PATCH"
+
+      - name: Install Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          rustup target add ${{ matrix.target }} --toolchain 1.95.0
+
+      - name: Install musl tools (Linux)
+        if: contains(matrix.target, 'musl')
+        shell: bash
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Build
+        shell: bash
+        working-directory: upstream/codex-rs
+        run: cargo build --release --target ${{ matrix.target }} -p codex-cli --bin codex
+
+      - name: Package (unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          BIN=upstream/codex-rs/target/${{ matrix.target }}/release/codex
+          "$BIN" --version
+          mkdir -p dist
+          cp "$BIN" dist/codex
+          tar -C dist -czf "codex-${{ matrix.target }}.tar.gz" codex
+          shasum -a 256 "codex-${{ matrix.target }}.tar.gz" > "codex-${{ matrix.target }}.tar.gz.sha256"
+
+      - name: Package (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $bin = "upstream/codex-rs/target/${{ matrix.target }}/release/codex.exe"
+          & $bin --version
+          Compress-Archive -Path $bin -DestinationPath "codex-${{ matrix.target }}.zip"
+          (Get-FileHash "codex-${{ matrix.target }}.zip" -Algorithm SHA256).Hash.ToLower() + "  codex-${{ matrix.target }}.zip" | Out-File -Encoding ascii "codex-${{ matrix.target }}.zip.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: codex-${{ matrix.target }}
+          path: |
+            codex-${{ matrix.target }}.*
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+
+      - name: Collect checksums
+        run: |
+          cat *.sha256 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.release_tag || github.ref_name }}
+        run: |
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Patched Codex CLI 0.144.4 ($TAG)" \
+            --notes "Prebuilt patched binaries of openai/codex \`rust-v0.144.4\` with \`patches/codex-0.144.4-all.patch\` applied. Built on GitHub-hosted runners by this repository's public workflow — see the Actions run for full provenance. Verify downloads against SHA256SUMS.txt." \
+            codex-*.tar.gz codex-*.zip *.sha256 SHA256SUMS.txt

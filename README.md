@@ -21,6 +21,37 @@ Measured on a real setup (macOS, 4 MCP servers, custom provider behind a proxy),
 
 All patches apply cleanly **only to the `rust-v0.144.4` tag**. Tests included; `cargo check --all-targets` passes for the host target and for `x86_64-pc-windows-gnu`.
 
+## Prebuilt binaries (no Rust required)
+
+Grab a binary from [**Releases**](https://github.com/lyy0709/codex-perf-patches/releases) — no toolchain needed:
+
+| Platform | Asset |
+|----------|-------|
+| macOS Apple Silicon | `codex-aarch64-apple-darwin.tar.gz` |
+| macOS Intel | `codex-x86_64-apple-darwin.tar.gz` |
+| Linux x86_64 (static musl) | `codex-x86_64-unknown-linux-musl.tar.gz` |
+| Linux arm64 (static musl) | `codex-aarch64-unknown-linux-musl.tar.gz` |
+| Windows x64 | `codex-x86_64-pc-windows-msvc.zip` |
+
+**Provenance:** every asset is built by this repo's public [GitHub Actions workflow](./.github/workflows/release.yml) on GitHub-hosted runners — upstream `rust-v0.144.4` + `patches/codex-0.144.4-all.patch`, nothing else. The full build log is linked from each release. Verify downloads against `SHA256SUMS.txt`:
+
+```bash
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+```
+
+Install over an npm-installed codex:
+
+```bash
+tar xzf codex-<target>.tar.gz
+./scripts/install-npm.sh ./codex        # macOS / Linux; backs up the original
+```
+
+On Windows, back up and replace
+`<npm root -g>\@openai\codex\node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\bin\codex.exe`
+with the extracted `codex.exe`.
+
+Don't want to trust prebuilt binaries? Build from source below — it's one script.
+
 ## Usage
 
 ### 1. Build a patched binary
